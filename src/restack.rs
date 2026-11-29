@@ -275,8 +275,9 @@ pub fn run(ctx: &mut Ctx, si: usize, onto_trunk: bool) -> Result<bool> {
 
 /// Restacks everything that replays cleanly and leaves each conflicting
 /// branch where it is, marked as needing a rebase, and each branch in `hold`
-/// where it is, unmarked. Returns the skipped branches and the held ones that
-/// would have moved.
+/// where it is, unmarked. A branch already marked for a conflict with the same
+/// branch stays marked without a word, whatever files it conflicts in now. Returns the branches
+/// newly skipped and the held ones that would have moved.
 pub fn run_skipping(ctx: &mut Ctx, si: usize, onto_trunk: bool, hold: &[String]) -> Result<(Vec<String>, Vec<String>)> {
     let plan = plan_below(ctx, si, onto_trunk, true, hold, ctx.store.file.stacks[si].branches.len())?;
     apply(ctx, &plan.updates)?;
@@ -284,16 +285,22 @@ pub fn run_skipping(ctx: &mut Ctx, si: usize, onto_trunk: bool, hold: &[String])
     for (b, base) in &plan.held {
         ctx.mark_held(b, base)?;
     }
-    for c in &plan.conflicts {
-        ctx.mark_needs_rebase(&c.branch, Some(&c.base))?;
+    let mut skipped = vec![];
+    for c in plan.conflicts {
+        let fp = c.onto_name.clone();
+        if ctx.known_conflict(&c.branch, &fp) {
+            continue;
+        }
+        ctx.mark_needs_rebase(&c.branch, Some(&c.base), Some(&fp))?;
         ui::warn(&format!(
             "skipped {}: it conflicts with {} in\n{}",
             ui::bold(&c.branch),
             ui::bold(&c.onto_name),
             c.files.iter().map(|f| format!("    {}", ui::red(f))).collect::<Vec<_>>().join("\n")
         ));
+        skipped.push(c.branch);
     }
-    Ok((plan.conflicts.into_iter().map(|c| c.branch).collect(), plan.held.into_iter().map(|(b, _)| b).collect()))
+    Ok((skipped, plan.held.into_iter().map(|(b, _)| b).collect()))
 }
 
 /// Restacks the branches below the nearest one that needs a rebase or would
@@ -307,7 +314,10 @@ pub fn run_below_conflict(ctx: &mut Ctx, si: usize) -> Result<usize> {
     apply(ctx, &plan.updates)?;
     clear_marks(ctx, &plan.clean);
     if let Some(c) = plan.conflicts.first() {
-        ctx.mark_needs_rebase(&c.branch, Some(&c.base))?;
+        let fp = c.onto_name.clone();
+        if !ctx.known_conflict(&c.branch, &fp) {
+            ctx.mark_needs_rebase(&c.branch, Some(&c.base), Some(&fp))?;
+        }
     }
     Ok(stop)
 }
@@ -320,8 +330,8 @@ fn clear_marks(ctx: &mut Ctx, branches: &[String]) {
 }
 
 /// Where `start_conflict` notes the branch to return to on `gt abort`, the
-/// branch being rebased, and the commit its own commits sat on:
-/// `<git-dir>/gt-rebase`, one per line.
+/// branch being rebased, the commit its own commits sat on, and the branch it
+/// conflicted with: `<git-dir>/gt-rebase`, one per line.
 pub fn abort_file(git_dir: &std::path::Path) -> std::path::PathBuf {
     git_dir.join("gt-rebase")
 }
@@ -351,7 +361,7 @@ fn start_conflict(ctx: &mut Ctx, c: &Conflict) -> Result<()> {
         return Ok(());
     }
     let orig = ctx.info.current_branch.clone().unwrap_or_default();
-    std::fs::write(abort_file(&ctx.info.git_dir), format!("{orig}\n{}\n{}\n", c.branch, c.base))?;
+    std::fs::write(abort_file(&ctx.info.git_dir), format!("{orig}\n{}\n{}\n{}\n", c.branch, c.base, c.onto_name))?;
     if orig != c.branch {
         git::run(&["checkout", "--quiet", &c.branch])?;
     }

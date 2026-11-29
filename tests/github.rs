@@ -429,6 +429,77 @@ fn sync_skips_a_conflicting_branch_and_marks_it() {
     assert_eq!(w.parent("feat-b"), w.head("feat-a").unwrap());
 }
 
+#[test]
+fn sync_stays_quiet_about_a_conflict_it_already_marked() {
+    let w = submitted();
+    w.advance_main("a.rs", "conflicting\n");
+    let a = w.head("feat-a").unwrap();
+    w.gt_ok(&["sync"]);
+
+    // main moves on without touching the conflict: feat-a stays marked, and sync says nothing of it.
+    w.advance_main("other.rs", "other\n");
+    let out = w.gt_ok(&["sync"]);
+    assert!(!out.stderr.contains("skipped feat-a"), "{out:?}");
+    assert!(!out.stderr.contains("need a rebase"), "{out:?}");
+    assert_eq!(w.head("feat-a").as_deref(), Some(a.as_str()), "left where it was");
+    assert_eq!(w.config("branch.feat-a.gtNeedsRebase").as_deref(), Some(a.as_str()));
+    assert!(line_of(&out.stdout, "feat-a").contains("needs rebase"), "{out:?}");
+}
+
+#[test]
+fn sync_reports_a_marked_branch_again_only_once_you_move_it() {
+    let w = World::with_github();
+    w.create("feat-a", "a.rs", "a\n");
+    w.write("x.rs", "x\n");
+    w.gt_ok(&["modify", "-a"]);
+    w.create("feat-b", "b.rs", "b\n");
+    w.gt_ok(&["submit"]);
+    w.advance_main("a.rs", "conflicting\n");
+    w.gt_ok(&["sync"]);
+
+    // Now it conflicts in x.rs too, but still with main: not news.
+    w.advance_main("x.rs", "conflicting\n");
+    let out = w.gt_ok(&["sync"]);
+    assert!(!out.stderr.contains("skipped feat-a"), "{out:?}");
+    assert!(!out.stderr.contains("need a rebase"), "{out:?}");
+
+    // Amending the branch makes any conflict after it news.
+    w.gt_ok(&["bottom"]);
+    w.write("b2.rs", "more\n");
+    w.git(&["add", "b2.rs"]);
+    w.git(&["commit", "--quiet", "--amend", "--no-edit"]);
+    let out = w.gt_ok(&["sync"]);
+    assert!(out.stderr.contains("skipped feat-a: it conflicts with main"), "{out:?}");
+}
+
+#[test]
+fn sync_reports_a_marked_branch_again_once_it_conflicts_with_another_branch() {
+    let w = submitted();
+    w.advance_main("b.rs", "conflicting\n");
+    let out = w.gt_ok(&["sync"]);
+    assert!(out.stderr.contains("skipped feat-b: it conflicts with feat-a"), "{out:?}");
+
+    // feat-a lands, so feat-b now sits on main and conflicts with it instead.
+    w.merge_pr(w.gh().pr_for("feat-a").number);
+    let out = w.gt_ok(&["sync"]);
+    assert!(out.stderr.contains("skipped feat-b: it conflicts with main"), "{out:?}");
+    assert!(out.stderr.contains("need a rebase"), "{out:?}");
+}
+
+#[test]
+fn sync_stays_quiet_after_aborting_the_same_conflict() {
+    let w = submitted();
+    w.advance_main("a.rs", "conflicting\n");
+    w.git(&["fetch", "--quiet", "origin"]);
+    w.gt_ok(&["bottom"]);
+    assert_eq!(w.gt(&["restack", "--trunk"]).code, 1);
+    w.gt_ok(&["abort"]);
+
+    let out = w.gt_ok(&["sync"]);
+    assert!(!out.stderr.contains("skipped feat-a"), "{out:?}");
+    assert!(line_of(&out.stdout, "feat-a").contains("needs rebase"), "{out:?}");
+}
+
 /// feat-a ← feat-b ← feat-c ← feat-d, unsubmitted, with feat-c skipped by sync on a conflict.
 fn stack_with_a_marked_branch() -> World {
     let w = World::with_github();

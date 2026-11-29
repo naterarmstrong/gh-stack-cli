@@ -87,6 +87,12 @@ fn held_bases(repo: &gix::Repository) -> HashMap<String, String> {
     branch_values(repo, "gtHeldBase")
 }
 
+/// The branch a needs-rebase mark's conflict was with, `branch.<b>.gtConflict`,
+/// so `gt sync` can tell a conflict it already reported from a new one.
+fn conflicts(repo: &gix::Repository) -> HashMap<String, String> {
+    branch_values(repo, "gtConflict")
+}
+
 /// The remote commit gt last reconciled each branch with, `branch.<b>.gtSynced`:
 /// what it last pushed there, or last took from there. The local branch is that
 /// commit plus whatever was done locally since, so it holds no edits of its own
@@ -115,6 +121,7 @@ pub struct Ctx {
     pub reviews: Vec<Review>,
     rebase_marks: HashMap<String, (String, Option<String>)>,
     held_bases: HashMap<String, String>,
+    conflicts: HashMap<String, String>,
     synced: HashMap<String, String>,
     upstreams: HashMap<String, (String, String)>,
     lock: Option<Lock>,
@@ -140,6 +147,7 @@ impl Ctx {
         let upstreams = upstreams(&repo, &tracked);
         let rebase_marks = rebase_marks(&repo);
         let held_bases = held_bases(&repo);
+        let conflicts = conflicts(&repo);
         let synced = synced(&repo);
         Ok(Ctx {
             info,
@@ -151,6 +159,7 @@ impl Ctx {
             reviews,
             rebase_marks,
             held_bases,
+            conflicts,
             synced,
             upstreams,
             lock,
@@ -186,6 +195,7 @@ impl Ctx {
         self.upstreams = upstreams(&repo, &tracked);
         self.rebase_marks = rebase_marks(&repo);
         self.held_bases = held_bases(&repo);
+        self.conflicts = conflicts(&repo);
         self.synced = synced(&repo);
         Ok(())
     }
@@ -209,8 +219,9 @@ impl Ctx {
     }
 
     /// Marks `branch` as needing a hand rebase, at its current tip. `base` is
-    /// the commit its own commits sit on, when known.
-    pub fn mark_needs_rebase(&mut self, branch: &str, base: Option<&str>) -> Result<()> {
+    /// the commit its own commits sit on, when known; `conflict` is the
+    /// branch it conflicted with, when known.
+    pub fn mark_needs_rebase(&mut self, branch: &str, base: Option<&str>, conflict: Option<&str>) -> Result<()> {
         let Some(c) = self.refs.heads.get(branch) else { return Ok(()) };
         // With one commit of its own the base is the tip's parent, so the tip alone says it.
         let base = base.filter(|b| c.parents.first().map(String::as_str) != Some(*b)).map(str::to_string);
@@ -220,13 +231,33 @@ impl Ctx {
         };
         git::run(&["config", &format!("branch.{branch}.gtNeedsRebase"), &value])?;
         self.rebase_marks.insert(branch.to_string(), (c.sha.clone(), base));
+        match conflict {
+            Some(fp) => {
+                git::run(&["config", &format!("branch.{branch}.gtConflict"), fp])?;
+                self.conflicts.insert(branch.to_string(), fp.to_string());
+            }
+            None => self.clear_conflict(branch),
+        }
         Ok(())
+    }
+
+    /// Whether `branch` is still marked as needing a rebase for a conflict with
+    /// `onto`: its tip hasn't moved and it conflicted with that same branch.
+    pub fn known_conflict(&self, branch: &str, onto: &str) -> bool {
+        self.needs_rebase(branch) && self.conflicts.get(branch).is_some_and(|b| b == onto)
     }
 
     /// Drops a branch's needs-rebase mark, if it has one.
     pub fn clear_needs_rebase(&mut self, branch: &str) {
         if self.rebase_marks.remove(branch).is_some() {
             let _ = git::run(&["config", "--unset", &format!("branch.{branch}.gtNeedsRebase")]);
+        }
+        self.clear_conflict(branch);
+    }
+
+    fn clear_conflict(&mut self, branch: &str) {
+        if self.conflicts.remove(branch).is_some() {
+            let _ = git::run(&["config", "--unset", &format!("branch.{branch}.gtConflict")]);
         }
     }
 

@@ -1097,8 +1097,12 @@ pub fn abort_cmd() -> Result<()> {
     let git_dir = git::repo_info(&git::open()?)?.git_dir;
     let note = std::fs::read_to_string(restack::abort_file(&git_dir)).unwrap_or_default();
     let mut lines = note.lines();
-    let (orig, branch, base) =
-        (lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().filter(|l| !l.is_empty()));
+    let (orig, branch, base, conflict) = (
+        lines.next().unwrap_or(""),
+        lines.next().unwrap_or(""),
+        lines.next().filter(|l| !l.is_empty()),
+        lines.next().filter(|l| !l.is_empty()),
+    );
     if !git::rebase_in_progress(&git_dir) {
         let _ = std::fs::remove_file(restack::abort_file(&git_dir));
         bail!("no rebase in progress");
@@ -1110,7 +1114,8 @@ pub fn abort_cmd() -> Result<()> {
     let mut ctx = Ctx::new(false)?;
     let branch = if branch.is_empty() { ctx.info.current_branch.clone().unwrap_or_default() } else { branch.into() };
     if !branch.is_empty() {
-        ctx.mark_needs_rebase(&branch, base)?;
+        // Noting the branch it conflicted with keeps a later sync quiet about the same conflict.
+        ctx.mark_needs_rebase(&branch, base, conflict)?;
         ui::ok(&format!("aborted restacking {}; marked it as needing a rebase", ui::bold(&branch)));
     }
     if !orig.is_empty() && ctx.info.current_branch.as_deref() != Some(orig) && ctx.refs.heads.contains_key(orig) {
