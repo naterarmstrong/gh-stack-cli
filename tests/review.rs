@@ -425,3 +425,49 @@ fn a_gh_stack_checkout_of_review_branches_is_a_review_stack() {
     w.gt_ok(&["review", "2"]);
     assert_eq!(w.state()["stacks"].as_array().unwrap().len(), 1, "re-recorded, not duplicated");
 }
+
+#[test]
+fn forget_drops_a_review_stack_and_gt_s_record_of_it() {
+    let (w, [_, _, r3]) = reviewed_stack();
+    w.git(&["checkout", "--quiet", "main"]);
+    w.create("mine", "m.rs", "m\n");
+    w.git(&["checkout", "--quiet", "r2"]);
+    w.gt_ok(&["forget", &r3.to_string(), "-f"]);
+    assert_eq!(w.current(), "main");
+    for b in ["r1", "r2", "r3"] {
+        assert_eq!(w.head(b), None, "{b}");
+        assert_eq!(w.config(&format!("branch.{b}.gtReview")), None, "{b}");
+    }
+    assert!(w.shared_stacks().is_empty(), "{}", w.state());
+    assert!(w.local_state()["reviews"].is_null(), "{}", w.local_state());
+    assert_eq!(w.stacks(), vec![vec!["mine"]]);
+    w.gt_ok(&["sync"]);
+    assert_eq!(w.head("r2"), None, "sync doesn't bring it back");
+}
+
+#[test]
+fn forget_drops_review_branches_chained_by_base_and_fork_refs() {
+    let w = World::with_github();
+    let r1 = their_pr(&w, "r1", "main", "r1.rs");
+    their_pr(&w, "r2", "r1", "r2.rs");
+    w.gt_ok(&["review", &r1.to_string()]);
+    assert!(w.head("r2").is_some(), "{}", w.git(&["branch"]));
+    w.gt_ok(&["forget", "r1", "-f"]);
+    assert_eq!(w.head("r1"), None);
+    assert_eq!(w.head("r2"), None);
+
+    let dir = w.teammate();
+    w.git_in(&dir, &["checkout", "--quiet", "-B", "fork-work", "origin/main"]);
+    write_in(&dir, "f.rs", "from a fork\n");
+    w.git_in(&dir, &["add", "-A"]);
+    w.git_in(&dir, &["commit", "--quiet", "-m", "Fork work"]);
+    let mut pr = FakePr::new("patch-1", "main");
+    pr.cross_repo = true;
+    let n = w.gh().add_pr(pr);
+    w.git_in(&dir, &["push", "--quiet", "origin", &format!("HEAD:refs/pull/{n}/head")]);
+    w.gt_ok(&["review", &n.to_string()]);
+    w.gt_ok(&["forget", "-f"]);
+    assert_eq!(w.head(&format!("pr/{n}")), None);
+    let out = w.git_raw(w.tmp.path(), &["rev-parse", "--verify", "--quiet", &format!("refs/gt/pull/{n}")]);
+    assert!(!out.ok(), "fork ref deleted: {out:?}");
+}

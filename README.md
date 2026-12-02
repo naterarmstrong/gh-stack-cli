@@ -146,6 +146,7 @@ Each `.git/gt-stack` entry is either a whole stack on a trunk, or local branches
 | Command | What it does |
 | --- | --- |
 | `gt delete [target]` (`dl`) | Delete a branch and everything above it in its stack, locally only. Opens a picker if you give no target. `-f` skips the confirmation. |
+| `gt forget [target]` | Forget a whole stack locally, yours or one pulled down with `gt review` or `gt cloud`: delete its local branches (and their `branch.<name>` config), any fork PR refs, and its entries in `.git/gh-stack` and `.git/gt-stack`. Takes any branch or PR in the stack, or the current branch's stack, or a picker. Remote branches, PRs and the GitHub stack stay as they are. `-f` skips the confirmation. |
 | `gt clear-merged` (`cm`) | Delete every local branch whose PR merged, but only if the branch is exactly what merged. `-D` also deletes branches whose local commit differs from what merged. `-f` skips the confirmation. |
 
 ### Reviewing others' PRs

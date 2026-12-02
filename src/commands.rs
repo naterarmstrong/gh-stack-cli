@@ -1231,6 +1231,143 @@ pub fn delete_upstack(target: Option<String>, force: bool) -> Result<()> {
     ctx.save()
 }
 
+/// Which record a forgotten stack lives in.
+enum Forget {
+    /// One of your stacks in `.git/gh-stack` and `.git/gt-stack`.
+    Own(usize),
+    /// A review stack recorded in `.git/gh-stack` by `gt review` or `gt cloud`.
+    Review(usize),
+    /// Review branches with no recorded stack, grouped by their PR bases.
+    Loose,
+}
+
+/// The stack holding `t` (a branch name, or a PR number or URL), and its branches bottom first.
+fn stack_to_forget(ctx: &Ctx, t: &str) -> Result<(Forget, Vec<String>)> {
+    let names = |s: &Stack| s.branches.iter().map(|b| b.branch.clone()).collect::<Vec<_>>();
+    let pr = parse_pr(t);
+    let holds = |s: &Stack| s.branches.iter().any(|b| b.branch == t || (pr.is_some() && b.pr_number() == pr));
+    if let Some(si) = ctx.store.file.stacks.iter().position(holds) {
+        return Ok((Forget::Own(si), names(&ctx.store.file.stacks[si])));
+    }
+    if let Some(ri) = ctx.store.reviews.iter().position(holds) {
+        return Ok((Forget::Review(ri), names(&ctx.store.reviews[ri])));
+    }
+    let r = ctx
+        .reviews
+        .iter()
+        .find(|r| r.branch == t || (pr.is_some() && r.pr == pr))
+        .ok_or_else(|| anyhow!("{t} is not part of a stack gt tracks"))?;
+    let (stacks, _) = review_stacks(&ctx.reviews, |r| r.base.clone(), &ctx.default_trunk());
+    let chain = stacks
+        .into_iter()
+        .find(|(members, _)| members.iter().any(|m| m.branch == r.branch))
+        .map(|(members, _)| members.iter().rev().map(|m| m.branch.clone()).collect())
+        .unwrap_or_else(|| vec![r.branch.clone()]);
+    Ok((Forget::Loose, chain))
+}
+
+/// Forgets a whole stack locally: deletes its local branches (and their
+/// `branch.<b>` config with them), any fork PR refs `gt review` fetched, and
+/// its entry in `.git/gh-stack` and `.git/gt-stack`. Works on your own
+/// stacks and on review stacks alike. Remote branches, PRs and the GitHub
+/// stack are left alone.
+pub fn forget(target: Option<String>, force: bool) -> Result<()> {
+    let mut ctx = Ctx::new(true)?;
+    let target = match target {
+        Some(t) => t,
+        None => match ctx.info.current_branch.clone() {
+            Some(c) if ctx.store.file.find(&c).is_some() || ctx.reviews.iter().any(|r| r.branch == c) => c,
+            _ => {
+                let sis: Vec<usize> = (0..ctx.store.file.stacks.len()).collect();
+                if sis.is_empty() {
+                    bail!("no stacks to forget; name a review branch or PR to forget one of those");
+                }
+                pick_branch(&ctx, "forget the stack of", &sis, |r| r.branch.is_some() && !r.is_trunk)?
+            }
+        },
+    };
+    let (which, branches) = stack_to_forget(&ctx, &target)?;
+    let trunk = match &which {
+        Forget::Own(si) => ctx.store.file.stacks[*si].trunk.branch.clone(),
+        Forget::Review(ri) => ctx.store.reviews[*ri].trunk.branch.clone(),
+        Forget::Loose => ctx.default_trunk(),
+    };
+
+    let busy: Vec<String> =
+        branches.iter().filter_map(|b| ctx.other_worktree(b).map(|wt| format!("{b} ({})", wt.display()))).collect();
+    if !busy.is_empty() {
+        bail!("can't forget a stack with branches checked out in other worktrees: {}", busy.join(", "));
+    }
+
+    let local: Vec<(String, String)> =
+        branches.iter().filter_map(|b| ctx.refs.head(b).map(|h| (b.clone(), h.to_string()))).collect();
+    let fork_refs: Vec<String> = ctx
+        .reviews
+        .iter()
+        .filter(|r| r.fork_pr().is_some() && branches.contains(&r.branch))
+        .map(|r| ctx.review_ref(r))
+        .collect();
+    errln!(
+        "Forgetting the stack on {} ({} branch(es), {} local); remote branches and PRs stay as they are:",
+        ui::bold(&trunk),
+        branches.len(),
+        local.len()
+    );
+    for b in branches.iter().rev() {
+        let note = match (ctx.refs.head(b), ctx.refs.remote.get(b)) {
+            (None, _) => ui::dim("  no local branch"),
+            (Some(_), None) if matches!(which, Forget::Own(_)) => ui::yellow("  never pushed"),
+            (Some(h), Some(r)) if r != h && matches!(which, Forget::Own(_)) => ui::yellow("  has unpushed changes"),
+            _ => String::new(),
+        };
+        let sha = ctx.refs.head(b).map(|h| ui::dim(ui::short(h))).unwrap_or_default();
+        errln!("  {} {sha}{note}", ui::bold(b));
+    }
+    if !force && !picker::confirm("Forget it?")? {
+        bail!("aborted; nothing forgotten");
+    }
+
+    // Step off the stack first, onto its trunk.
+    if ctx.info.current_branch.as_deref().is_some_and(|c| branches.iter().any(|b| b == c)) {
+        let free = ctx.refs.heads.contains_key(&trunk) && ctx.other_worktree(&trunk).is_none();
+        let (args, label) = if free {
+            (vec!["checkout".to_string(), "--quiet".into(), trunk.clone()], trunk.clone())
+        } else {
+            let tip = ctx.trunk_tip(&trunk)?;
+            (
+                vec!["checkout".to_string(), "--quiet".into(), "--detach".into(), tip.clone()],
+                format!("{trunk} (detached at {})", ui::short(&tip)),
+            )
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = git::run_raw(None, &args, None, &[])?;
+        if !out.ok {
+            bail!("couldn't move off {target}; nothing forgotten: {}", out.stderr.trim());
+        }
+        ui::info(&format!("moved to {}", ui::bold(&label)));
+    }
+
+    for (b, h) in local.iter().rev() {
+        git::run(&["branch", "--quiet", "-D", b])?;
+        ui::ok(&format!("deleted {} {}", ui::bold(b), ui::dim(&format!("(was {})", ui::short(h)))));
+    }
+    for r in &fork_refs {
+        git::run(&["update-ref", "-d", r])?;
+    }
+    match which {
+        Forget::Own(si) => {
+            ctx.store.file.stacks.remove(si);
+        }
+        Forget::Review(ri) => {
+            ctx.store.reviews.remove(ri);
+        }
+        Forget::Loose => {}
+    }
+    ctx.save()?;
+    ui::ok(&format!("forgot the stack on {}", ui::bold(&trunk)));
+    Ok(())
+}
+
 // ───────────────────────────── fetch / push helpers ─────────────────────────────
 
 /// Fetches the given branches into remote-tracking refs in a single `git fetch`.

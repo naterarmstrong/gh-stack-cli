@@ -161,6 +161,15 @@ enum Cmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Forget a whole stack locally, yours or a review stack: delete its local branches and
+    /// its entries in .git/gh-stack and .git/gt-stack (current branch's stack, or picker)
+    Forget {
+        /// Any branch in the stack (name or PR number)
+        target: Option<String>,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Delete every local branch whose PR merged (only if the branch is exactly what merged)
     #[command(name = "clear-merged", visible_alias = "cm")]
     ClearMerged {
@@ -289,6 +298,7 @@ fn main() {
         Cmd::Get { target } => commands::get(target),
         Cmd::Track { branches, trunk } => commands::track(branches, trunk),
         Cmd::Delete { target, force } => commands::delete_upstack(target, force),
+        Cmd::Forget { target, force } => commands::forget(target, force),
         Cmd::ClearMerged { force, include_diverged } => commands::clear_merged(force, include_diverged),
         Cmd::Review { target } => commands::review(target),
         Cmd::Cloud { target } => commands::cloud(target),

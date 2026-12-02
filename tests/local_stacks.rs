@@ -262,3 +262,51 @@ fn gh_stack_adding_a_branch_takes_it_over() {
     assert_eq!(w.local_stacks(), strings(&[&["feat-c", "feat-d"]]));
     assert_eq!(w.local_state()["stacks"][0]["on"], "feat-b");
 }
+
+#[test]
+fn forget_drops_a_shared_stack_and_its_local_branches_above() {
+    let w = pr_with_local_branches_above();
+    w.git(&["checkout", "--quiet", "feat-b"]);
+    w.gt_ok(&["create", "other", "-m", "Other"]);
+    w.git(&["checkout", "--quiet", "main"]);
+    w.create("solo", "s.rs", "s\n");
+    w.git(&["checkout", "--quiet", "feat-b"]);
+    let before = w.gh().prs().len();
+
+    let out = w.gt_ok(&["forget", "-f"]);
+    assert!(out.stderr.contains("moved to main"), "{out:?}");
+    assert_eq!(w.current(), "main");
+    for b in ["feat-a", "feat-b", "feat-c", "other"] {
+        assert_eq!(w.head(b), None, "{b}");
+        assert_eq!(w.config(&format!("branch.{b}.merge")), None, "{b}");
+    }
+    assert!(w.shared_stacks().is_empty(), "{}", w.state());
+    assert_eq!(w.local_stacks(), strings(&[&["solo"]]), "other stacks are kept");
+    assert!(w.remote_head("feat-a").is_some(), "remote branches are left alone");
+    assert_eq!(w.gh().prs().len(), before, "PRs are left alone");
+
+    w.gt_ok(&["sync"]);
+    assert!(w.shared_stacks().is_empty(), "sync doesn't bring it back");
+    assert_eq!(w.head("feat-a"), None);
+}
+
+#[test]
+fn forget_by_pr_number_and_its_refusals() {
+    let w = pr_with_local_branches_above();
+    let out = w.gt_err(&["forget", "1"]);
+    assert!(out.stderr.contains("no terminal"), "{out:?}");
+    assert!(w.head("feat-a").is_some(), "nothing forgotten");
+    let out = w.gt_err(&["forget", "nope", "-f"]);
+    assert!(out.stderr.contains("not part of a stack gt tracks"), "{out:?}");
+
+    w.git(&["checkout", "--quiet", "main"]);
+    let wt = w.tmp.path().join("wt");
+    w.git(&["worktree", "add", "--quiet", wt.to_str().unwrap(), "feat-c"]);
+    let out = w.gt_err(&["forget", "1", "-f"]);
+    assert!(out.stderr.contains("checked out in other worktrees: feat-c"), "{out:?}");
+    w.git(&["worktree", "remove", "--force", wt.to_str().unwrap()]);
+
+    w.gt_ok(&["forget", "#1", "-f"]);
+    assert!(w.stacks().is_empty());
+    assert_eq!(w.head("feat-c"), None);
+}
